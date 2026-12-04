@@ -43,6 +43,9 @@ func ProcessUpload(file *os.File, knoxiq bool) {
 		PrintError(err)
 		os.Exit(1)
 	}
+	if err := exportFileIDToGitHubEnv(os.Getenv, akFile.ID); err != nil {
+		PrintError(err)
+	}
 	t := tabby.New()
 	t.AddLine(akFile.ID)
 	t.Print()
