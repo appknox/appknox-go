@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -40,12 +41,21 @@ const (
 type toolRunner struct {
 	root      string
 	verifyCmd string
-	vault     *secretVault
-	changed   map[string]bool // repo paths created / edited / deleted
+	// repoURL is the clean (credential-free) origin URL, used to override
+	// the worktree's remote.origin.url for the verify subprocess: some CI
+	// providers (GitLab) configure origin with an embedded job token.
+	repoURL string
+	// extraBlockedWritePath is one more CI-control path to block writes to,
+	// beyond blockedWritePathRe's static patterns (e.g. GitLab's
+	// CI_CONFIG_PATH, when it isn't the default .gitlab-ci.yml).
+	extraBlockedWritePath string
+	vault                 *secretVault
+	changed               map[string]bool // repo paths created / edited / deleted
 }
 
-func newToolRunner(root, verifyCmd string) *toolRunner {
-	return &toolRunner{root: root, verifyCmd: verifyCmd, vault: newSecretVault(), changed: map[string]bool{}}
+func newToolRunner(root, verifyCmd, repoURL, extraBlockedWritePath string) *toolRunner {
+	return &toolRunner{root: root, verifyCmd: verifyCmd, repoURL: repoURL,
+		extraBlockedWritePath: extraBlockedWritePath, vault: newSecretVault(), changed: map[string]bool{}}
 }
 
 // changedFiles lists every path the agent changed, sorted.
@@ -137,15 +147,19 @@ func (t *toolRunner) resolve(rel string) (string, error) {
 }
 
 // resolveForWrite is resolve plus a check against CI/build control files
-// (.github/, .gitmodules, .gitattributes) that must stay read-only: editing
-// them could change what runs during verify, which still has CI secrets.
+// (.github/, .gitlab-ci.yml, bitbucket-pipelines.yml, .gitmodules,
+// .gitattributes, ...) that must stay read-only: editing them could change
+// what runs during verify or in the next CI pipeline, either of which still
+// has the project's CI secrets.
 func (t *toolRunner) resolveForWrite(rel string) (string, error) {
 	abs, err := t.resolve(rel)
 	if err != nil {
 		return "", err
 	}
 	clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "./")
-	if blockedWritePathRe.MatchString(clean) {
+	blocked := blockedWritePathRe.MatchString(clean) ||
+		(t.extraBlockedWritePath != "" && clean == filepath.ToSlash(path.Clean(t.extraBlockedWritePath)))
+	if blocked {
 		return "", fmt.Errorf("invalid tool input: %s is a CI/build control file and cannot be changed", clean)
 	}
 	return abs, nil
@@ -414,7 +428,7 @@ func (t *toolRunner) runVerify(ctx context.Context) (string, error) {
 	if t.verifyCmd == "" {
 		return "", errors.New("no --verify-cmd is configured")
 	}
-	ok, output := runVerifyCommand(ctx, t.root, t.verifyCmd)
+	ok, output := runVerifyCommand(ctx, t.root, t.verifyCmd, t.repoURL)
 	if len(output) > verifyTailBytes {
 		output = "…" + truncateUTF8Tail(output, verifyTailBytes)
 	}
@@ -429,8 +443,10 @@ func (t *toolRunner) runVerify(ctx context.Context) (string, error) {
 // task) in dir and returns whether it passed plus its combined output. The
 // command runs with CI secrets scrubbed from its environment: the agent can
 // edit build scripts that this then executes, and the run still has
-// CI_TOKEN in its own environment at this point.
-func runVerifyCommand(ctx context.Context, dir, command string) (bool, string) {
+// CI_TOKEN in its own environment at this point. repoURL (the clean,
+// credential-free origin URL) overrides remote.origin.url for this
+// subprocess tree: see scrubbedVerifyEnv.
+func runVerifyCommand(ctx context.Context, dir, command, repoURL string) (bool, string) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 	var cmd *exec.Cmd
@@ -440,7 +456,7 @@ func runVerifyCommand(ctx context.Context, dir, command string) (bool, string) {
 		cmd = exec.CommandContext(ctx, "sh", "-c", command)
 	}
 	cmd.Dir = dir
-	cmd.Env = scrubbedVerifyEnv()
+	cmd.Env = scrubbedVerifyEnv(repoURL)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -451,20 +467,40 @@ func runVerifyCommand(ctx context.Context, dir, command string) (bool, string) {
 // credentials (tokens, keys, passwords) so verify never sees them.
 var secretEnvKeyRe = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|_KEY$|APIKEY|CREDENTIAL)`)
 
+// credentialedURLValueRe catches an env value that embeds user:pass@
+// credentials in a URL, by shape rather than by variable name — e.g.
+// GitLab's CI_REPOSITORY_URL, which is
+// https://gitlab-ci-token:<CI_JOB_TOKEN>@host/group/project.git.
+var credentialedURLValueRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^/@\s]+:[^/@\s]+@`)
+
 // scrubbedVerifyEnv is the current process environment with CI-secret-shaped
-// variables (CI_TOKEN among them) removed.
-func scrubbedVerifyEnv() []string {
+// variables (CI_TOKEN among them), and any value that embeds URL
+// credentials, removed. If repoURL is set, it also overrides
+// remote.origin.url for the verify subprocess (and anything it spawns):
+// GitLab configures the worktree's shared origin remote with the same
+// token-bearing URL as CI_REPOSITORY_URL, so "git remote get-url origin" (or
+// a build script that runs it) would otherwise still read the job token.
+// This override is env-scoped — it never rewrites the on-disk .git/config
+// the worktree shares with the main checkout — so a script that reads that
+// file directly still sees the real URL; only the generic git-command path
+// is covered.
+func scrubbedVerifyEnv(repoURL string) []string {
 	env := os.Environ()
-	out := make([]string, 0, len(env))
+	out := make([]string, 0, len(env)+3)
 	for _, kv := range env {
-		key := kv
+		key, value := kv, ""
 		if i := strings.IndexByte(kv, '='); i >= 0 {
-			key = kv[:i]
+			key, value = kv[:i], kv[i+1:]
 		}
-		if key == "CI_TOKEN" || secretEnvKeyRe.MatchString(key) {
+		if key == "CI_TOKEN" || key == "CI_REPOSITORY_URL" ||
+			secretEnvKeyRe.MatchString(key) || credentialedURLValueRe.MatchString(value) {
 			continue
 		}
 		out = append(out, kv)
+	}
+	if repoURL != "" {
+		out = append(out, "GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=remote.origin.url", "GIT_CONFIG_VALUE_0="+repoURL)
 	}
 	return out
 }

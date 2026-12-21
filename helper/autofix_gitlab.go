@@ -29,6 +29,7 @@ type gitlabMR struct {
 	WebURL       string     `json:"web_url"`
 	State        string     `json:"state"` // opened | closed | merged | locked
 	MergedAt     *time.Time `json:"merged_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 	CreatedAt    time.Time  `json:"created_at"`
 	SourceBranch string     `json:"source_branch"`
 	SHA          string     `json:"sha"`
@@ -39,8 +40,16 @@ func (mr *gitlabMR) toAutofixPR() *autofixPR {
 	if state == "opened" {
 		state = "open"
 	}
+	mergedAt := mr.MergedAt
+	if state == "merged" && mergedAt == nil {
+		// GitLab can return merged_at as null for some merged MRs (e.g. one
+		// whose commits already existed on the target branch); fall back to
+		// updated_at so prepareBranch's "MergedAt == nil → reopen" check
+		// doesn't mistake a merged MR for one closed without merging.
+		mergedAt = &mr.UpdatedAt
+	}
 	return &autofixPR{
-		Number: mr.IID, HTMLURL: mr.WebURL, State: state, MergedAt: mr.MergedAt,
+		Number: mr.IID, HTMLURL: mr.WebURL, State: state, MergedAt: mergedAt,
 		HeadRef: mr.SourceBranch, HeadSHA: mr.SHA,
 	}
 }

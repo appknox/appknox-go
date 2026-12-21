@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/appknox/appknox-go/appknox"
 	"github.com/stretchr/testify/assert"
@@ -245,7 +246,7 @@ func fixtureRepo(t *testing.T) string {
 }
 
 func TestToolsListAndSearch(t *testing.T) {
-	tr := newToolRunner(fixtureRepo(t), "")
+	tr := newToolRunner(fixtureRepo(t), "", "", "")
 	files := tr.repoFiles(1000)
 	assert.Contains(t, files, "app/build.gradle")
 	assert.Contains(t, files, ".github/workflows/ci.yml") // listed / readable, but not writable
@@ -266,7 +267,7 @@ func TestToolsListAndSearch(t *testing.T) {
 }
 
 func TestToolsReadWholeFileWithSecretsMasked(t *testing.T) {
-	tr := newToolRunner(fixtureRepo(t), "")
+	tr := newToolRunner(fixtureRepo(t), "", "", "")
 	res := runTool(t, tr, "read_file", map[string]interface{}{"path": "app/src/main/java/com/acme/Login.kt", "start_line": 0.0, "end_line": 0.0})
 	require.True(t, res.OK)
 	assert.Contains(t, res.Output, "     1| class Login {")
@@ -284,7 +285,7 @@ func TestToolsReadWholeFileWithSecretsMasked(t *testing.T) {
 
 func TestToolsEditCreateDelete(t *testing.T) {
 	root := fixtureRepo(t)
-	tr := newToolRunner(root, "")
+	tr := newToolRunner(root, "", "", "")
 
 	// LF edit on a CRLF file keeps CRLF
 	res := runTool(t, tr, "edit_file", map[string]interface{}{
@@ -343,12 +344,12 @@ func TestToolsEditCreateDelete(t *testing.T) {
 
 func TestToolsVerify(t *testing.T) {
 	root := fixtureRepo(t)
-	res := runTool(t, newToolRunner(root, ""), "run_verify", map[string]interface{}{})
+	res := runTool(t, newToolRunner(root, "", "", ""), "run_verify", map[string]interface{}{})
 	assert.False(t, res.OK)
-	res = runTool(t, newToolRunner(root, "exit 3"), "run_verify", map[string]interface{}{})
+	res = runTool(t, newToolRunner(root, "exit 3", "", ""), "run_verify", map[string]interface{}{})
 	assert.True(t, res.OK)
 	assert.Contains(t, res.Output, "verify FAILED")
-	res = runTool(t, newToolRunner(root, "echo fine"), "run_verify", map[string]interface{}{})
+	res = runTool(t, newToolRunner(root, "echo fine", "", ""), "run_verify", map[string]interface{}{})
 	assert.Contains(t, res.Output, "verify passed")
 }
 
@@ -362,7 +363,7 @@ func TestBlockedFilesNarrowedNotBroadened(t *testing.T) {
 }
 
 func TestDotGitCheckIsCaseInsensitive(t *testing.T) {
-	tr := newToolRunner(fixtureRepo(t), "")
+	tr := newToolRunner(fixtureRepo(t), "", "", "")
 	for _, rel := range []string{".git/config", ".Git/config", ".GIT/HEAD"} {
 		res := runTool(t, tr, "read_file", map[string]interface{}{"path": rel})
 		assert.False(t, res.OK, rel)
@@ -375,7 +376,7 @@ func TestSymlinkCannotEscapeRepo(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret"), 0o644))
 	require.NoError(t, os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root, "app", "escape.txt")))
 
-	tr := newToolRunner(root, "")
+	tr := newToolRunner(root, "", "", "")
 	res := runTool(t, tr, "read_file", map[string]interface{}{"path": "app/escape.txt"})
 	assert.False(t, res.OK)
 	res = runTool(t, tr, "edit_file", map[string]interface{}{"path": "app/escape.txt", "old_text": "x", "new_text": "y"})
@@ -388,7 +389,7 @@ func TestWritesDeniedUnderGithubAndGitControlFiles(t *testing.T) {
 		".gitmodules":              "[submodule]\n",
 		".gitattributes":           "* text=auto\n",
 	})
-	tr := newToolRunner(root, "")
+	tr := newToolRunner(root, "", "", "")
 	for _, rel := range []string{".github/workflows/ci.yml", ".gitmodules", ".gitattributes"} {
 		res := runTool(t, tr, "edit_file", map[string]interface{}{"path": rel, "old_text": "x", "new_text": "y"})
 		assert.False(t, res.OK, rel)
@@ -398,6 +399,94 @@ func TestWritesDeniedUnderGithubAndGitControlFiles(t *testing.T) {
 		res = runTool(t, tr, "read_file", map[string]interface{}{"path": rel})
 		assert.True(t, res.OK, rel)
 	}
+}
+
+func TestWriteDeniedUnderExtraBlockedPath(t *testing.T) {
+	root := writeRepo(t, map[string]string{"ci/build.yml": "jobs: {}\n", "other.yml": "ok: true\n"})
+	tr := newToolRunner(root, "", "", "ci/build.yml")
+	res := runTool(t, tr, "edit_file", map[string]interface{}{"path": "ci/build.yml", "old_text": "x", "new_text": "y"})
+	assert.False(t, res.OK)
+	res = runTool(t, tr, "edit_file", map[string]interface{}{"path": "other.yml", "old_text": "ok: true", "new_text": "ok: false"})
+	assert.True(t, res.OK)
+}
+
+func TestScrubbedVerifyEnvDropsSecretsAndCredentialedURLs(t *testing.T) {
+	t.Setenv("CI_TOKEN", "tok")
+	t.Setenv("CI_REPOSITORY_URL", "https://gitlab-ci-token:jobtoken@gitlab.example.com/acme/app.git")
+	t.Setenv("SOME_OTHER_CRED_URL", "https://user:pass@example.com/x")
+	t.Setenv("AUTOFIX_TEST_KEEP", "keep-me")
+
+	env := scrubbedVerifyEnv("https://gitlab.example.com/acme/app")
+	joined := strings.Join(env, "\n")
+	assert.NotContains(t, joined, "jobtoken")
+	assert.NotContains(t, joined, "CI_REPOSITORY_URL")
+	assert.NotContains(t, joined, "user:pass")
+	assert.NotContains(t, joined, "CI_TOKEN=tok")
+	assert.Contains(t, joined, "AUTOFIX_TEST_KEEP=keep-me")
+	assert.Contains(t, joined, "GIT_CONFIG_KEY_0=remote.origin.url")
+	assert.Contains(t, joined, "GIT_CONFIG_VALUE_0=https://gitlab.example.com/acme/app")
+}
+
+func TestScrubbedVerifyEnvNoOverrideWithoutRepoURL(t *testing.T) {
+	env := scrubbedVerifyEnv("")
+	for _, kv := range env {
+		assert.False(t, strings.HasPrefix(kv, "GIT_CONFIG_"), kv)
+	}
+}
+
+func TestGitLabMergedWithNullMergedAtIsNotReopened(t *testing.T) {
+	mr := &gitlabMR{IID: 3, State: "merged", MergedAt: nil, UpdatedAt: time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)}
+	pr := mr.toAutofixPR()
+	assert.Equal(t, "merged", pr.State)
+	require.NotNil(t, pr.MergedAt)
+	assert.Equal(t, mr.UpdatedAt, *pr.MergedAt)
+}
+
+// fakeForge is a minimal autofixForge for driving prepareBranch directly,
+// without an HTTP server: only latestAutofixPR and reopenPR are exercised by
+// TestPrepareBranchTreatsMergedStateAsFreshStart.
+type fakeForge struct {
+	pr           *autofixPR
+	reopenCalled bool
+}
+
+func (f *fakeForge) latestAutofixPR(context.Context, string, string) (*autofixPR, int, error) {
+	return f.pr, 0, nil
+}
+func (f *fakeForge) branchExists(context.Context, string) (bool, error) { return false, nil }
+func (f *fakeForge) createBranch(context.Context, string, string) error { return nil }
+func (f *fakeForge) deleteBranch(context.Context, string) error         { return nil }
+func (f *fakeForge) reopenPR(context.Context, int) error {
+	f.reopenCalled = true
+	return nil
+}
+func (f *fakeForge) createPR(context.Context, string, string, string, string) (*autofixPR, error) {
+	return nil, nil
+}
+func (f *fakeForge) updatePR(context.Context, int, string, string) error { return nil }
+
+func TestPrepareBranchTreatsMergedStateAsFreshStart(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := writeRepo(t, map[string]string{"a.txt": "one\n"})
+	git(t, dir, "init", "-q", "-b", "main")
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "init")
+	sha := git(t, dir, "rev-parse", "HEAD")
+
+	// A merged MR with no merged_at (the GitLab quirk this guards against)
+	// must not be routed through reopen(): it should look like "no PR
+	// tracks this branch" and start fresh instead.
+	forge := &fakeForge{pr: &autofixPR{Number: 3, State: "merged", MergedAt: nil, HeadSHA: sha}}
+	run := &autofixRun{
+		ctx: context.Background(), root: dir, forge: forge, head: "appknox-autofix/main",
+		env: &autofixCIEnv{BaseBranch: "main", BaseSHA: sha},
+	}
+	require.NoError(t, run.prepareBranch())
+	t.Cleanup(run.cleanup)
+	assert.Nil(t, run.pr)
+	assert.False(t, forge.reopenCalled)
 }
 
 func TestValidAutofixHead(t *testing.T) {
@@ -410,7 +499,7 @@ func TestValidAutofixHead(t *testing.T) {
 }
 
 func TestToolsUnknownTool(t *testing.T) {
-	res := runTool(t, newToolRunner(t.TempDir(), ""), "rm_rf", map[string]interface{}{})
+	res := runTool(t, newToolRunner(t.TempDir(), "", "", ""), "rm_rf", map[string]interface{}{})
 	assert.False(t, res.OK)
 }
 
@@ -419,7 +508,7 @@ func TestReadFilePaging(t *testing.T) {
 	for i := 0; i < readPageLines+10; i++ {
 		b.WriteString("x\n")
 	}
-	tr := newToolRunner(writeRepo(t, map[string]string{"big.txt": b.String()}), "")
+	tr := newToolRunner(writeRepo(t, map[string]string{"big.txt": b.String()}), "", "", "")
 	res := runTool(t, tr, "read_file", map[string]interface{}{"path": "big.txt"})
 	require.True(t, res.OK)
 	assert.Contains(t, res.Output, fmt.Sprintf("read from line %d", readPageLines+1))

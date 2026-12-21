@@ -325,7 +325,12 @@ func (r *autofixRun) prepareBranch() error {
 	switch {
 	case pr != nil && pr.State == "open":
 		existing = true
-	case pr != nil && pr.MergedAt == nil: // closed without merge → reopen
+	// "merged" is checked explicitly (not just MergedAt == nil): a forge can
+	// report a merged PR with no merged-at timestamp (GitLab does, for an
+	// MR whose commits already existed on the target branch), and treating
+	// that as "closed without merge" would try to reopen an already-merged
+	// PR instead of starting fresh.
+	case pr != nil && pr.State != "merged" && pr.MergedAt == nil: // closed without merge → reopen
 		existing = r.reopen(pr)
 	default: // merged or no PR: start fresh from base
 		pr = nil
@@ -404,7 +409,7 @@ func (r *autofixRun) handlePrepare(msg *appknox.AutofixMessage) error {
 			return err
 		}
 	}
-	r.tools = newToolRunner(r.git.dir, r.opts.VerifyCmd)
+	r.tools = newToolRunner(r.git.dir, r.opts.VerifyCmd, r.env.RepoURL, r.env.ExtraBlockedWritePath)
 	files := r.tools.repoFiles(autofixMaxRepoFiles)
 	req := &appknox.AutofixPrepareReply{
 		InReplyToSeq:    msg.Seq,
@@ -465,7 +470,7 @@ func (r *autofixRun) handleFinish(msg *appknox.AutofixMessage) (bool, error) {
 
 	body := p.PR.Body
 	if r.opts.VerifyCmd != "" {
-		if ok, _ := runVerifyCommand(r.ctx, r.git.dir, r.opts.VerifyCmd); !ok {
+		if ok, _ := runVerifyCommand(r.ctx, r.git.dir, r.opts.VerifyCmd, r.env.RepoURL); !ok {
 			body = "> **Warning:** the configured verify command (`--verify-cmd`) failed on " +
 				"this change. Check the CI log before merging.\n\n" + body
 		}

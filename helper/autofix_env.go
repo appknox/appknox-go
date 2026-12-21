@@ -24,6 +24,11 @@ type autofixCIEnv struct {
 	BaseSHA       string // commit the CI run built
 	EventName     string
 	BasicAuthUser string // git push basic-auth username placeholder for the token
+	// ExtraBlockedWritePath is an extra CI-control file path (repo-root
+	// relative) the fix agent must never write, beyond blockedWritePathRe's
+	// static patterns — e.g. GitLab's CI_CONFIG_PATH, when a project points
+	// its pipeline config somewhere other than .gitlab-ci.yml.
+	ExtraBlockedWritePath string
 }
 
 // apiCIProvider maps the CLI's internal provider name to the value Mycroft's
@@ -144,6 +149,13 @@ func readGitLabCIEnv(getenv func(string) string) (*autofixCIEnv, error) {
 		return nil, errors.New("CI_PROJECT_PATH is not set")
 	}
 	env.RepoURL = env.ServerURL + "/" + env.Repository
+	// A project can point its pipeline config somewhere other than the
+	// default .gitlab-ci.yml (already in blockedWritePathRe); block that
+	// path too. This still doesn't cover files reached only through that
+	// config's own `include: local:` entries — see blockedWritePathRe.
+	if path := getenv("CI_CONFIG_PATH"); path != "" && path != ".gitlab-ci.yml" {
+		env.ExtraBlockedWritePath = path
+	}
 
 	if getenv("CI_COMMIT_TAG") != "" {
 		return nil, errors.New("autofix needs a branch build (tag pipelines are not supported)")
