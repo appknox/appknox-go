@@ -114,8 +114,18 @@ var blockedFileRe = regexp.MustCompile(`(?i)(^|/)(` +
 
 // blockedWritePathRe: CI/build control files the agent can read for context
 // but never create, edit or delete — a compromised build script here could
-// run with the CI environment (including GITHUB_TOKEN) during verify.
-var blockedWritePathRe = regexp.MustCompile(`(?i)^\.github(/.*)?$|^\.gitmodules$|^\.gitattributes$`)
+// run with the CI environment (including CI_TOKEN) during verify, or with
+// the project's CI/CD variables once the pushed appknox-autofix branch
+// triggers its own pipeline.
+//
+// Known gap: GitLab's `include: local:` lets .gitlab-ci.yml pull in job
+// definitions from an arbitrary path elsewhere in the repo (and a project
+// can rename its root config file via CI_CONFIG_PATH — handled separately,
+// see autofixCIEnv.ExtraBlockedWritePath). Neither this regex nor that path
+// can discover those included files without parsing YAML, so an edit to one
+// of them is not blocked here.
+var blockedWritePathRe = regexp.MustCompile(`(?i)^\.github(/.*)?$|^\.gitlab(/.*)?$|^\.gitlab-ci\.ya?ml$|` +
+	`^bitbucket-pipelines\.ya?ml$|^\.gitmodules$|^\.gitattributes$`)
 
 // Directories skipped when listing / searching (generated, vendored, VCS).
 // The agent can still read or change a path inside them by name.

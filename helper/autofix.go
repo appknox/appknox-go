@@ -61,9 +61,9 @@ func ProcessAutofix(opts AutofixOptions) int {
 		PrintError(err)
 		return 1
 	}
-	token := os.Getenv("GITHUB_TOKEN")
+	token := os.Getenv("CI_TOKEN")
 	if token == "" {
-		PrintError("GITHUB_TOKEN is not set. Pass it as env: GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} " +
+		PrintError("CI_TOKEN is not set. Pass it as a masked CI secret env var " +
 			"(the token stays on the runner and is never sent to Appknox)")
 		return 1
 	}
@@ -87,7 +87,7 @@ func ProcessAutofix(opts AutofixOptions) int {
 		FileID:              fileID,
 		RepoURL:             env.RepoURL,
 		BaseBranch:          env.BaseBranch,
-		CIProvider:          env.Provider,
+		CIProvider:          apiCIProvider(env.Provider),
 		LikelihoodThreshold: opts.LikelihoodThreshold,
 	})
 	if err != nil {
@@ -95,7 +95,7 @@ func ProcessAutofix(opts AutofixOptions) int {
 	}
 	run := &autofixRun{
 		ctx: ctx, api: client.Autofix, job: job, env: env, opts: opts, root: root, token: token,
-		gh: newGitHubClient(env.APIURL, env.Repository, token),
+		forge: newForgeClient(env, token),
 	}
 	if job.Attached {
 		run.inProgressPrinted = true
@@ -121,13 +121,13 @@ func reportCreateError(err error) int {
 }
 
 type autofixRun struct {
-	ctx  context.Context
-	api  *appknox.AutofixService
-	gh   *githubClient
-	job  *appknox.AutofixJob
-	env  *autofixCIEnv
-	opts AutofixOptions
-	root string
+	ctx   context.Context
+	api   *appknox.AutofixService
+	forge autofixForge
+	job   *appknox.AutofixJob
+	env   *autofixCIEnv
+	opts  AutofixOptions
+	root  string
 	// token authenticates git push explicitly instead of relying on
 	// whatever credential helper the CI checkout step may have persisted.
 	token string
@@ -137,7 +137,7 @@ type autofixRun struct {
 	cleanup       func()
 	tools         *toolRunner
 	head          string
-	pr            *githubPR // PR being updated (open / reopened), nil → new PR
+	pr            *autofixPR // PR being updated (open / reopened), nil → new PR
 	conflictFiles []string
 	lastSeq       int
 
@@ -308,15 +308,15 @@ func validAutofixHead(head string) bool {
 	return true
 }
 
-// prepareBranch picks the PR to update (GitHub is the only source of truth
-// for PR state) and builds a worktree with base merged in.
+// prepareBranch picks the PR to update (the host's API is the only source of
+// truth for PR state) and builds a worktree with base merged in.
 func (r *autofixRun) prepareBranch() error {
 	ctx := r.ctx
 	main := &gitRunner{dir: r.root}
 	if err := main.fetchCommit(ctx, r.env.BaseBranch, r.env.BaseSHA); err != nil {
 		return fmt.Errorf("could not fetch the CI commit: %w", err)
 	}
-	pr, _, err := r.gh.latestAutofixPR(ctx, r.head, r.env.BaseBranch)
+	pr, _, err := r.forge.latestAutofixPR(ctx, r.head, r.env.BaseBranch)
 	if err != nil {
 		return fmt.Errorf("could not list autofix pull requests: %w", err)
 	}
@@ -325,21 +325,26 @@ func (r *autofixRun) prepareBranch() error {
 	switch {
 	case pr != nil && pr.State == "open":
 		existing = true
-	case pr != nil && pr.MergedAt == nil: // closed without merge → reopen
+	// "merged" is checked explicitly (not just MergedAt == nil): a forge can
+	// report a merged PR with no merged-at timestamp (GitLab does, for an
+	// MR whose commits already existed on the target branch), and treating
+	// that as "closed without merge" would try to reopen an already-merged
+	// PR instead of starting fresh.
+	case pr != nil && pr.State != "merged" && pr.MergedAt == nil: // closed without merge → reopen
 		existing = r.reopen(pr)
 	default: // merged or no PR: start fresh from base
 		pr = nil
 	}
 	if !existing {
 		pr = nil
-		if exists, err := r.gh.branchExists(ctx, r.head); err != nil {
+		if exists, err := r.forge.branchExists(ctx, r.head); err != nil {
 			return err
 		} else if exists {
 			// r.head is always under AutofixBranchPrefix (validAutofixHead),
 			// so this can only discard a prior/stray appknox-autofix branch,
 			// never a real branch — but still log it since it is a delete.
 			PrintError(fmt.Sprintf("autofix: deleting stale branch %s (no open or reopenable PR tracks it)", r.head))
-			if err := r.gh.deleteBranch(ctx, r.head); err != nil {
+			if err := r.forge.deleteBranch(ctx, r.head); err != nil {
 				return fmt.Errorf("could not delete stale branch %s: %w", r.head, err)
 			}
 		}
@@ -370,20 +375,20 @@ func (r *autofixRun) prepareBranch() error {
 
 // reopen restores a deleted head branch at the PR's head commit and reopens
 // the PR. false → caller falls back to a fresh branch + new PR.
-func (r *autofixRun) reopen(pr *githubPR) bool {
+func (r *autofixRun) reopen(pr *autofixPR) bool {
 	ctx := r.ctx
-	exists, err := r.gh.branchExists(ctx, r.head)
+	exists, err := r.forge.branchExists(ctx, r.head)
 	if err != nil {
 		PrintError(fmt.Sprintf("autofix: could not check if branch %s exists: %v", r.head, err))
 		return false
 	}
 	if !exists {
-		if err := r.gh.createBranch(ctx, r.head, pr.Head.SHA); err != nil {
+		if err := r.forge.createBranch(ctx, r.head, pr.HeadSHA); err != nil {
 			PrintError(fmt.Sprintf("autofix: could not recreate branch %s: %v", r.head, err))
 			return false
 		}
 	}
-	if err := r.gh.reopenPR(ctx, pr.Number); err != nil {
+	if err := r.forge.reopenPR(ctx, pr.Number); err != nil {
 		PrintError(fmt.Sprintf("autofix: could not reopen PR #%d: %v", pr.Number, err))
 		return false
 	}
@@ -404,7 +409,7 @@ func (r *autofixRun) handlePrepare(msg *appknox.AutofixMessage) error {
 			return err
 		}
 	}
-	r.tools = newToolRunner(r.git.dir, r.opts.VerifyCmd)
+	r.tools = newToolRunner(r.git.dir, r.opts.VerifyCmd, r.env.RepoURL, r.env.ExtraBlockedWritePath)
 	files := r.tools.repoFiles(autofixMaxRepoFiles)
 	req := &appknox.AutofixPrepareReply{
 		InReplyToSeq:    msg.Seq,
@@ -465,7 +470,7 @@ func (r *autofixRun) handleFinish(msg *appknox.AutofixMessage) (bool, error) {
 
 	body := p.PR.Body
 	if r.opts.VerifyCmd != "" {
-		if ok, _ := runVerifyCommand(r.ctx, r.git.dir, r.opts.VerifyCmd); !ok {
+		if ok, _ := runVerifyCommand(r.ctx, r.git.dir, r.opts.VerifyCmd, r.env.RepoURL); !ok {
 			body = "> **Warning:** the configured verify command (`--verify-cmd`) failed on " +
 				"this change. Check the CI log before merging.\n\n" + body
 		}
@@ -494,18 +499,18 @@ func (r *autofixRun) handleFinish(msg *appknox.AutofixMessage) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := r.git.push(finishCtx, r.head, r.token); err != nil {
+	if err := r.git.push(finishCtx, r.head, r.env.BasicAuthUser, r.token); err != nil {
 		return false, abortWith(pushFailureReason(err), err)
 	}
 
 	var prURL string
 	if r.pr != nil {
-		if err := r.gh.updatePR(finishCtx, r.pr.Number, p.PR.Title, body); err != nil {
+		if err := r.forge.updatePR(finishCtx, r.pr.Number, p.PR.Title, body); err != nil {
 			PrintError(fmt.Sprintf("autofix: could not update PR #%d title/body: %v", r.pr.Number, err))
 		}
 		prURL = r.pr.HTMLURL
 	} else {
-		pr, err := r.gh.createPR(finishCtx, r.head, r.env.BaseBranch, p.PR.Title, body)
+		pr, err := r.forge.createPR(finishCtx, r.head, r.env.BaseBranch, p.PR.Title, body)
 		if err != nil {
 			if hint := prCreateHint(err); hint != "" {
 				err = fmt.Errorf("%w (%s)", err, hint)

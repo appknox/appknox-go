@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/appknox/appknox-go/appknox"
 	"github.com/stretchr/testify/assert"
@@ -84,6 +85,110 @@ func TestAutofixEnvOwnBranchIsSkipped(t *testing.T) {
 	assert.ErrorIs(t, err, errAutofixBranchSkip)
 }
 
+func baseGitLabEnv() map[string]string {
+	return map[string]string{
+		"GITLAB_CI": "true", "CI_PROJECT_PATH": "acme/app", "CI_SERVER_URL": "https://gitlab.com",
+		"CI_PIPELINE_SOURCE": "push", "CI_COMMIT_REF_NAME": "main", "CI_COMMIT_SHA": "deadbeef",
+	}
+}
+
+func TestAutofixEnvGitLabPush(t *testing.T) {
+	env, err := readAutofixCIEnv(envFrom(baseGitLabEnv()))
+	require.NoError(t, err)
+	assert.Equal(t, "gitlab_ci", env.Provider)
+	assert.Equal(t, "https://gitlab.com/acme/app", env.RepoURL)
+	assert.Equal(t, "main", env.BaseBranch)
+	assert.Equal(t, "deadbeef", env.BaseSHA)
+	assert.Equal(t, "oauth2", env.BasicAuthUser)
+}
+
+func TestAutofixEnvGitLabMergeRequestUsesSourceBranchAndSHA(t *testing.T) {
+	m := baseGitLabEnv()
+	m["CI_PIPELINE_SOURCE"] = "merge_request_event"
+	m["CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"] = "feature/x"
+	m["CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"] = "abc123"
+	m["CI_PROJECT_ID"] = "1"
+	m["CI_MERGE_REQUEST_SOURCE_PROJECT_ID"] = "1"
+	env, err := readAutofixCIEnv(envFrom(m))
+	require.NoError(t, err)
+	assert.Equal(t, "feature/x", env.BaseBranch)
+	assert.Equal(t, "abc123", env.BaseSHA)
+}
+
+func TestAutofixEnvGitLabRefusals(t *testing.T) {
+	fork := baseGitLabEnv()
+	fork["CI_PIPELINE_SOURCE"] = "merge_request_event"
+	fork["CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"] = "x"
+	fork["CI_PROJECT_ID"] = "1"
+	fork["CI_MERGE_REQUEST_SOURCE_PROJECT_ID"] = "2"
+	tag := baseGitLabEnv()
+	tag["CI_COMMIT_TAG"] = "v1.0.0"
+	notGitLab := baseGitLabEnv()
+	delete(notGitLab, "GITLAB_CI")
+	for name, m := range map[string]map[string]string{"fork": fork, "tag": tag, "not_gitlab": notGitLab} {
+		_, err := readAutofixCIEnv(envFrom(m))
+		assert.Error(t, err, name)
+		assert.NotErrorIs(t, err, errAutofixBranchSkip, name)
+	}
+}
+
+func TestAutofixEnvGitLabOwnBranchIsSkipped(t *testing.T) {
+	m := baseGitLabEnv()
+	m["CI_COMMIT_REF_NAME"] = "appknox-autofix/main"
+	_, err := readAutofixCIEnv(envFrom(m))
+	assert.ErrorIs(t, err, errAutofixBranchSkip)
+}
+
+func baseBitbucketEnv() map[string]string {
+	return map[string]string{
+		"BITBUCKET_REPO_FULL_NAME": "acme/app", "BITBUCKET_BRANCH": "main", "BITBUCKET_COMMIT": "deadbeef",
+	}
+}
+
+func TestAutofixEnvBitbucketPush(t *testing.T) {
+	env, err := readAutofixCIEnv(envFrom(baseBitbucketEnv()))
+	require.NoError(t, err)
+	assert.Equal(t, "bitbucket_pipelines", env.Provider)
+	assert.Equal(t, "https://bitbucket.org/acme/app", env.RepoURL)
+	assert.Equal(t, "main", env.BaseBranch)
+	assert.Equal(t, "deadbeef", env.BaseSHA)
+	assert.Equal(t, "x-token-auth", env.BasicAuthUser)
+}
+
+func TestAutofixEnvBitbucketPullRequestUsesPRSourceBranch(t *testing.T) {
+	m := baseBitbucketEnv()
+	m["BITBUCKET_PR_ID"] = "7"
+	m["BITBUCKET_BRANCH"] = "feature/x" // Bitbucket sets this to the PR's source branch
+	env, err := readAutofixCIEnv(envFrom(m))
+	require.NoError(t, err)
+	assert.Equal(t, "feature/x", env.BaseBranch)
+}
+
+func TestAutofixEnvBitbucketRefusals(t *testing.T) {
+	tag := baseBitbucketEnv()
+	tag["BITBUCKET_TAG"] = "v1.0.0"
+	notBitbucket := baseBitbucketEnv()
+	delete(notBitbucket, "BITBUCKET_COMMIT")
+	for name, m := range map[string]map[string]string{"tag": tag, "not_bitbucket": notBitbucket} {
+		_, err := readAutofixCIEnv(envFrom(m))
+		assert.Error(t, err, name)
+		assert.NotErrorIs(t, err, errAutofixBranchSkip, name)
+	}
+}
+
+func TestAutofixEnvBitbucketOwnBranchIsSkipped(t *testing.T) {
+	m := baseBitbucketEnv()
+	m["BITBUCKET_BRANCH"] = "appknox-autofix/main"
+	_, err := readAutofixCIEnv(envFrom(m))
+	assert.ErrorIs(t, err, errAutofixBranchSkip)
+}
+
+func TestAPICIProvider(t *testing.T) {
+	assert.Equal(t, "github_actions", apiCIProvider("github_actions"))
+	assert.Equal(t, "ci_pipeline", apiCIProvider("gitlab_ci"))
+	assert.Equal(t, "ci_pipeline", apiCIProvider("bitbucket_pipelines"))
+}
+
 func TestResolveFileID(t *testing.T) {
 	id, err := resolveAutofixFileID(12, envFrom(map[string]string{"APPKNOX_FILE_ID": "99"}))
 	require.NoError(t, err)
@@ -141,7 +246,7 @@ func fixtureRepo(t *testing.T) string {
 }
 
 func TestToolsListAndSearch(t *testing.T) {
-	tr := newToolRunner(fixtureRepo(t), "")
+	tr := newToolRunner(fixtureRepo(t), "", "", "")
 	files := tr.repoFiles(1000)
 	assert.Contains(t, files, "app/build.gradle")
 	assert.Contains(t, files, ".github/workflows/ci.yml") // listed / readable, but not writable
@@ -162,7 +267,7 @@ func TestToolsListAndSearch(t *testing.T) {
 }
 
 func TestToolsReadWholeFileWithSecretsMasked(t *testing.T) {
-	tr := newToolRunner(fixtureRepo(t), "")
+	tr := newToolRunner(fixtureRepo(t), "", "", "")
 	res := runTool(t, tr, "read_file", map[string]interface{}{"path": "app/src/main/java/com/acme/Login.kt", "start_line": 0.0, "end_line": 0.0})
 	require.True(t, res.OK)
 	assert.Contains(t, res.Output, "     1| class Login {")
@@ -180,7 +285,7 @@ func TestToolsReadWholeFileWithSecretsMasked(t *testing.T) {
 
 func TestToolsEditCreateDelete(t *testing.T) {
 	root := fixtureRepo(t)
-	tr := newToolRunner(root, "")
+	tr := newToolRunner(root, "", "", "")
 
 	// LF edit on a CRLF file keeps CRLF
 	res := runTool(t, tr, "edit_file", map[string]interface{}{
@@ -239,12 +344,12 @@ func TestToolsEditCreateDelete(t *testing.T) {
 
 func TestToolsVerify(t *testing.T) {
 	root := fixtureRepo(t)
-	res := runTool(t, newToolRunner(root, ""), "run_verify", map[string]interface{}{})
+	res := runTool(t, newToolRunner(root, "", "", ""), "run_verify", map[string]interface{}{})
 	assert.False(t, res.OK)
-	res = runTool(t, newToolRunner(root, "exit 3"), "run_verify", map[string]interface{}{})
+	res = runTool(t, newToolRunner(root, "exit 3", "", ""), "run_verify", map[string]interface{}{})
 	assert.True(t, res.OK)
 	assert.Contains(t, res.Output, "verify FAILED")
-	res = runTool(t, newToolRunner(root, "echo fine"), "run_verify", map[string]interface{}{})
+	res = runTool(t, newToolRunner(root, "echo fine", "", ""), "run_verify", map[string]interface{}{})
 	assert.Contains(t, res.Output, "verify passed")
 }
 
@@ -258,7 +363,7 @@ func TestBlockedFilesNarrowedNotBroadened(t *testing.T) {
 }
 
 func TestDotGitCheckIsCaseInsensitive(t *testing.T) {
-	tr := newToolRunner(fixtureRepo(t), "")
+	tr := newToolRunner(fixtureRepo(t), "", "", "")
 	for _, rel := range []string{".git/config", ".Git/config", ".GIT/HEAD"} {
 		res := runTool(t, tr, "read_file", map[string]interface{}{"path": rel})
 		assert.False(t, res.OK, rel)
@@ -271,7 +376,7 @@ func TestSymlinkCannotEscapeRepo(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret"), 0o644))
 	require.NoError(t, os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root, "app", "escape.txt")))
 
-	tr := newToolRunner(root, "")
+	tr := newToolRunner(root, "", "", "")
 	res := runTool(t, tr, "read_file", map[string]interface{}{"path": "app/escape.txt"})
 	assert.False(t, res.OK)
 	res = runTool(t, tr, "edit_file", map[string]interface{}{"path": "app/escape.txt", "old_text": "x", "new_text": "y"})
@@ -284,7 +389,7 @@ func TestWritesDeniedUnderGithubAndGitControlFiles(t *testing.T) {
 		".gitmodules":              "[submodule]\n",
 		".gitattributes":           "* text=auto\n",
 	})
-	tr := newToolRunner(root, "")
+	tr := newToolRunner(root, "", "", "")
 	for _, rel := range []string{".github/workflows/ci.yml", ".gitmodules", ".gitattributes"} {
 		res := runTool(t, tr, "edit_file", map[string]interface{}{"path": rel, "old_text": "x", "new_text": "y"})
 		assert.False(t, res.OK, rel)
@@ -294,6 +399,94 @@ func TestWritesDeniedUnderGithubAndGitControlFiles(t *testing.T) {
 		res = runTool(t, tr, "read_file", map[string]interface{}{"path": rel})
 		assert.True(t, res.OK, rel)
 	}
+}
+
+func TestWriteDeniedUnderExtraBlockedPath(t *testing.T) {
+	root := writeRepo(t, map[string]string{"ci/build.yml": "jobs: {}\n", "other.yml": "ok: true\n"})
+	tr := newToolRunner(root, "", "", "ci/build.yml")
+	res := runTool(t, tr, "edit_file", map[string]interface{}{"path": "ci/build.yml", "old_text": "x", "new_text": "y"})
+	assert.False(t, res.OK)
+	res = runTool(t, tr, "edit_file", map[string]interface{}{"path": "other.yml", "old_text": "ok: true", "new_text": "ok: false"})
+	assert.True(t, res.OK)
+}
+
+func TestScrubbedVerifyEnvDropsSecretsAndCredentialedURLs(t *testing.T) {
+	t.Setenv("CI_TOKEN", "tok")
+	t.Setenv("CI_REPOSITORY_URL", "https://gitlab-ci-token:jobtoken@gitlab.example.com/acme/app.git")
+	t.Setenv("SOME_OTHER_CRED_URL", "https://user:pass@example.com/x")
+	t.Setenv("AUTOFIX_TEST_KEEP", "keep-me")
+
+	env := scrubbedVerifyEnv("https://gitlab.example.com/acme/app")
+	joined := strings.Join(env, "\n")
+	assert.NotContains(t, joined, "jobtoken")
+	assert.NotContains(t, joined, "CI_REPOSITORY_URL")
+	assert.NotContains(t, joined, "user:pass")
+	assert.NotContains(t, joined, "CI_TOKEN=tok")
+	assert.Contains(t, joined, "AUTOFIX_TEST_KEEP=keep-me")
+	assert.Contains(t, joined, "GIT_CONFIG_KEY_0=remote.origin.url")
+	assert.Contains(t, joined, "GIT_CONFIG_VALUE_0=https://gitlab.example.com/acme/app")
+}
+
+func TestScrubbedVerifyEnvNoOverrideWithoutRepoURL(t *testing.T) {
+	env := scrubbedVerifyEnv("")
+	for _, kv := range env {
+		assert.False(t, strings.HasPrefix(kv, "GIT_CONFIG_"), kv)
+	}
+}
+
+func TestGitLabMergedWithNullMergedAtIsNotReopened(t *testing.T) {
+	mr := &gitlabMR{IID: 3, State: "merged", MergedAt: nil, UpdatedAt: time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)}
+	pr := mr.toAutofixPR()
+	assert.Equal(t, "merged", pr.State)
+	require.NotNil(t, pr.MergedAt)
+	assert.Equal(t, mr.UpdatedAt, *pr.MergedAt)
+}
+
+// fakeForge is a minimal autofixForge for driving prepareBranch directly,
+// without an HTTP server: only latestAutofixPR and reopenPR are exercised by
+// TestPrepareBranchTreatsMergedStateAsFreshStart.
+type fakeForge struct {
+	pr           *autofixPR
+	reopenCalled bool
+}
+
+func (f *fakeForge) latestAutofixPR(context.Context, string, string) (*autofixPR, int, error) {
+	return f.pr, 0, nil
+}
+func (f *fakeForge) branchExists(context.Context, string) (bool, error) { return false, nil }
+func (f *fakeForge) createBranch(context.Context, string, string) error { return nil }
+func (f *fakeForge) deleteBranch(context.Context, string) error         { return nil }
+func (f *fakeForge) reopenPR(context.Context, int) error {
+	f.reopenCalled = true
+	return nil
+}
+func (f *fakeForge) createPR(context.Context, string, string, string, string) (*autofixPR, error) {
+	return nil, nil
+}
+func (f *fakeForge) updatePR(context.Context, int, string, string) error { return nil }
+
+func TestPrepareBranchTreatsMergedStateAsFreshStart(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := writeRepo(t, map[string]string{"a.txt": "one\n"})
+	git(t, dir, "init", "-q", "-b", "main")
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "init")
+	sha := git(t, dir, "rev-parse", "HEAD")
+
+	// A merged MR with no merged_at (the GitLab quirk this guards against)
+	// must not be routed through reopen(): it should look like "no PR
+	// tracks this branch" and start fresh instead.
+	forge := &fakeForge{pr: &autofixPR{Number: 3, State: "merged", MergedAt: nil, HeadSHA: sha}}
+	run := &autofixRun{
+		ctx: context.Background(), root: dir, forge: forge, head: "appknox-autofix/main",
+		env: &autofixCIEnv{BaseBranch: "main", BaseSHA: sha},
+	}
+	require.NoError(t, run.prepareBranch())
+	t.Cleanup(run.cleanup)
+	assert.Nil(t, run.pr)
+	assert.False(t, forge.reopenCalled)
 }
 
 func TestValidAutofixHead(t *testing.T) {
@@ -306,7 +499,7 @@ func TestValidAutofixHead(t *testing.T) {
 }
 
 func TestToolsUnknownTool(t *testing.T) {
-	res := runTool(t, newToolRunner(t.TempDir(), ""), "rm_rf", map[string]interface{}{})
+	res := runTool(t, newToolRunner(t.TempDir(), "", "", ""), "rm_rf", map[string]interface{}{})
 	assert.False(t, res.OK)
 }
 
@@ -315,7 +508,7 @@ func TestReadFilePaging(t *testing.T) {
 	for i := 0; i < readPageLines+10; i++ {
 		b.WriteString("x\n")
 	}
-	tr := newToolRunner(writeRepo(t, map[string]string{"big.txt": b.String()}), "")
+	tr := newToolRunner(writeRepo(t, map[string]string{"big.txt": b.String()}), "", "", "")
 	res := runTool(t, tr, "read_file", map[string]interface{}{"path": "big.txt"})
 	require.True(t, res.OK)
 	assert.Contains(t, res.Output, fmt.Sprintf("read from line %d", readPageLines+1))
@@ -394,9 +587,8 @@ func TestReopenRestoresDeletedBranch(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	run := &autofixRun{ctx: context.Background(), gh: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
-	pr := &githubPR{Number: 3}
-	pr.Head.SHA = "s3"
+	run := &autofixRun{ctx: context.Background(), forge: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
+	pr := &autofixPR{Number: 3, HeadSHA: "s3"}
 	assert.True(t, run.reopen(pr))
 	assert.Equal(t, []string{
 		"GET /repos/acme/app/branches/appknox-autofix/main",
@@ -415,8 +607,8 @@ func TestReopenFailureFallsBack(t *testing.T) {
 		w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
-	run := &autofixRun{ctx: context.Background(), gh: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
-	assert.False(t, run.reopen(&githubPR{Number: 3}))
+	run := &autofixRun{ctx: context.Background(), forge: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
+	assert.False(t, run.reopen(&autofixPR{Number: 3}))
 }
 
 func TestPrCreateHint(t *testing.T) {

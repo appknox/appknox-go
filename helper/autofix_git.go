@@ -17,8 +17,8 @@ import (
 var errNothingToCommit = errors.New("nothing to commit")
 
 const (
-	autofixGitName  = "github-actions[bot]"
-	autofixGitEmail = "41898282+github-actions[bot]@users.noreply.github.com"
+	autofixGitName  = "appknox-autofix[bot]"
+	autofixGitEmail = "autofix-bot@appknox.com"
 )
 
 // gitRunner runs the git binary in one directory. Never force-pushes.
@@ -210,8 +210,10 @@ func (g *gitRunner) commit(ctx context.Context, files []string, message string) 
 // push is a normal (never forced) push of HEAD to refs/heads/<branch>,
 // authenticated explicitly with token rather than relying on whatever
 // credential helper the CI checkout step may (or may not) have persisted.
-func (g *gitRunner) push(ctx context.Context, branch, token string) error {
-	basicAuth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+// username is the host's documented basic-auth placeholder for a token
+// (e.g. "x-access-token" for GitHub, "oauth2" for GitLab).
+func (g *gitRunner) push(ctx context.Context, branch, username, token string) error {
+	basicAuth := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
 	extraEnv := []string{
 		"GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=http.extraheader",
