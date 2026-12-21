@@ -429,7 +429,7 @@ func (t *toolRunner) runVerify(ctx context.Context) (string, error) {
 // task) in dir and returns whether it passed plus its combined output. The
 // command runs with CI secrets scrubbed from its environment: the agent can
 // edit build scripts that this then executes, and the run still has
-// GITHUB_TOKEN in its own environment at this point.
+// CI_TOKEN in its own environment at this point.
 func runVerifyCommand(ctx context.Context, dir, command string) (bool, string) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
@@ -452,7 +452,7 @@ func runVerifyCommand(ctx context.Context, dir, command string) (bool, string) {
 var secretEnvKeyRe = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|_KEY$|APIKEY|CREDENTIAL)`)
 
 // scrubbedVerifyEnv is the current process environment with CI-secret-shaped
-// variables (GITHUB_TOKEN among them) removed.
+// variables (CI_TOKEN among them) removed.
 func scrubbedVerifyEnv() []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env))
@@ -461,7 +461,7 @@ func scrubbedVerifyEnv() []string {
 		if i := strings.IndexByte(kv, '='); i >= 0 {
 			key = kv[:i]
 		}
-		if key == "GITHUB_TOKEN" || secretEnvKeyRe.MatchString(key) {
+		if key == "CI_TOKEN" || secretEnvKeyRe.MatchString(key) {
 			continue
 		}
 		out = append(out, kv)

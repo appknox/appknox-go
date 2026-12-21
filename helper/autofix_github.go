@@ -14,7 +14,7 @@ import (
 )
 
 // githubClient is a minimal GitHub REST client using the CI token
-// (GITHUB_TOKEN). The token never leaves the CI runner.
+// (CI_TOKEN). The token never leaves the CI runner.
 type githubClient struct {
 	apiURL string
 	repo   string // owner/repo
@@ -32,6 +32,13 @@ type githubPR struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
+}
+
+func (pr *githubPR) toAutofixPR() *autofixPR {
+	return &autofixPR{
+		Number: pr.Number, HTMLURL: pr.HTMLURL, State: pr.State, MergedAt: pr.MergedAt,
+		HeadRef: pr.Head.Ref, HeadSHA: pr.Head.SHA,
+	}
 }
 
 type githubAPIError struct {
@@ -95,7 +102,7 @@ func (g *githubClient) do(ctx context.Context, method, path string, body, out in
 
 // latestAutofixPR returns the PR to use for head → base: the newest open one
 // (warning if there are several), else the newest of any state. nil if none.
-func (g *githubClient) latestAutofixPR(ctx context.Context, head, base string) (*githubPR, int, error) {
+func (g *githubClient) latestAutofixPR(ctx context.Context, head, base string) (*autofixPR, int, error) {
 	owner := strings.SplitN(g.repo, "/", 2)[0]
 	query := url.Values{}
 	query.Set("head", owner+":"+head)
@@ -130,9 +137,9 @@ func (g *githubClient) latestAutofixPR(ctx context.Context, head, base string) (
 		}
 	}
 	if newestOpen != nil {
-		return newestOpen, openCount, nil
+		return newestOpen.toAutofixPR(), openCount, nil
 	}
-	return &matching[0], 0, nil
+	return matching[0].toAutofixPR(), 0, nil
 }
 
 func (g *githubClient) branchExists(ctx context.Context, branch string) (bool, error) {
@@ -163,7 +170,7 @@ func (g *githubClient) reopenPR(ctx context.Context, number int) error {
 	return err
 }
 
-func (g *githubClient) createPR(ctx context.Context, head, base, title, body string) (*githubPR, error) {
+func (g *githubClient) createPR(ctx context.Context, head, base, title, body string) (*autofixPR, error) {
 	var pr githubPR
 	_, err := g.do(ctx, "POST", "/repos/"+g.repo+"/pulls", map[string]interface{}{
 		"title": title, "head": head, "base": base, "body": body, "draft": false,
@@ -171,7 +178,7 @@ func (g *githubClient) createPR(ctx context.Context, head, base, title, body str
 	if err != nil {
 		return nil, err
 	}
-	return &pr, nil
+	return pr.toAutofixPR(), nil
 }
 
 func (g *githubClient) updatePR(ctx context.Context, number int, title, body string) error {

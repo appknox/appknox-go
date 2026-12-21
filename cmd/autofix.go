@@ -18,10 +18,13 @@ const (
 var autofixCmd = &cobra.Command{
 	Use:   "autofix",
 	Short: "Fix KnoxIQ findings in the repository and open / update a pull request.",
-	Long: `Applies KnoxIQ remediations to the CI branch and opens (or updates) a pull request
+	Long: `Applies KnoxIQ remediations to the CI branch and opens (or updates) a pull/merge request
 on appknox-autofix/<branch>. Run it after "appknox cicheck" in the same pipeline,
-with the file id of that upload (--file-id or APPKNOX_FILE_ID). Needs GITHUB_TOKEN
-with contents: write and pull-requests: write.`,
+with the file id of that upload (--file-id or APPKNOX_FILE_ID). Supports GitHub Actions,
+GitLab CI and Bitbucket Pipelines. Needs CI_TOKEN: a token for the repository's host
+(GitHub: contents: write, pull-requests: write; GitLab: a project/personal access token
+with the api scope; Bitbucket: a repository/project access token with pull request and
+repository write access).`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		opts, err := parseAutofixOptions(cmd)

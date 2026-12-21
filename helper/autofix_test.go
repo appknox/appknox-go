@@ -84,6 +84,110 @@ func TestAutofixEnvOwnBranchIsSkipped(t *testing.T) {
 	assert.ErrorIs(t, err, errAutofixBranchSkip)
 }
 
+func baseGitLabEnv() map[string]string {
+	return map[string]string{
+		"GITLAB_CI": "true", "CI_PROJECT_PATH": "acme/app", "CI_SERVER_URL": "https://gitlab.com",
+		"CI_PIPELINE_SOURCE": "push", "CI_COMMIT_REF_NAME": "main", "CI_COMMIT_SHA": "deadbeef",
+	}
+}
+
+func TestAutofixEnvGitLabPush(t *testing.T) {
+	env, err := readAutofixCIEnv(envFrom(baseGitLabEnv()))
+	require.NoError(t, err)
+	assert.Equal(t, "gitlab_ci", env.Provider)
+	assert.Equal(t, "https://gitlab.com/acme/app", env.RepoURL)
+	assert.Equal(t, "main", env.BaseBranch)
+	assert.Equal(t, "deadbeef", env.BaseSHA)
+	assert.Equal(t, "oauth2", env.BasicAuthUser)
+}
+
+func TestAutofixEnvGitLabMergeRequestUsesSourceBranchAndSHA(t *testing.T) {
+	m := baseGitLabEnv()
+	m["CI_PIPELINE_SOURCE"] = "merge_request_event"
+	m["CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"] = "feature/x"
+	m["CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"] = "abc123"
+	m["CI_PROJECT_ID"] = "1"
+	m["CI_MERGE_REQUEST_SOURCE_PROJECT_ID"] = "1"
+	env, err := readAutofixCIEnv(envFrom(m))
+	require.NoError(t, err)
+	assert.Equal(t, "feature/x", env.BaseBranch)
+	assert.Equal(t, "abc123", env.BaseSHA)
+}
+
+func TestAutofixEnvGitLabRefusals(t *testing.T) {
+	fork := baseGitLabEnv()
+	fork["CI_PIPELINE_SOURCE"] = "merge_request_event"
+	fork["CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"] = "x"
+	fork["CI_PROJECT_ID"] = "1"
+	fork["CI_MERGE_REQUEST_SOURCE_PROJECT_ID"] = "2"
+	tag := baseGitLabEnv()
+	tag["CI_COMMIT_TAG"] = "v1.0.0"
+	notGitLab := baseGitLabEnv()
+	delete(notGitLab, "GITLAB_CI")
+	for name, m := range map[string]map[string]string{"fork": fork, "tag": tag, "not_gitlab": notGitLab} {
+		_, err := readAutofixCIEnv(envFrom(m))
+		assert.Error(t, err, name)
+		assert.NotErrorIs(t, err, errAutofixBranchSkip, name)
+	}
+}
+
+func TestAutofixEnvGitLabOwnBranchIsSkipped(t *testing.T) {
+	m := baseGitLabEnv()
+	m["CI_COMMIT_REF_NAME"] = "appknox-autofix/main"
+	_, err := readAutofixCIEnv(envFrom(m))
+	assert.ErrorIs(t, err, errAutofixBranchSkip)
+}
+
+func baseBitbucketEnv() map[string]string {
+	return map[string]string{
+		"BITBUCKET_REPO_FULL_NAME": "acme/app", "BITBUCKET_BRANCH": "main", "BITBUCKET_COMMIT": "deadbeef",
+	}
+}
+
+func TestAutofixEnvBitbucketPush(t *testing.T) {
+	env, err := readAutofixCIEnv(envFrom(baseBitbucketEnv()))
+	require.NoError(t, err)
+	assert.Equal(t, "bitbucket_pipelines", env.Provider)
+	assert.Equal(t, "https://bitbucket.org/acme/app", env.RepoURL)
+	assert.Equal(t, "main", env.BaseBranch)
+	assert.Equal(t, "deadbeef", env.BaseSHA)
+	assert.Equal(t, "x-token-auth", env.BasicAuthUser)
+}
+
+func TestAutofixEnvBitbucketPullRequestUsesPRSourceBranch(t *testing.T) {
+	m := baseBitbucketEnv()
+	m["BITBUCKET_PR_ID"] = "7"
+	m["BITBUCKET_BRANCH"] = "feature/x" // Bitbucket sets this to the PR's source branch
+	env, err := readAutofixCIEnv(envFrom(m))
+	require.NoError(t, err)
+	assert.Equal(t, "feature/x", env.BaseBranch)
+}
+
+func TestAutofixEnvBitbucketRefusals(t *testing.T) {
+	tag := baseBitbucketEnv()
+	tag["BITBUCKET_TAG"] = "v1.0.0"
+	notBitbucket := baseBitbucketEnv()
+	delete(notBitbucket, "BITBUCKET_COMMIT")
+	for name, m := range map[string]map[string]string{"tag": tag, "not_bitbucket": notBitbucket} {
+		_, err := readAutofixCIEnv(envFrom(m))
+		assert.Error(t, err, name)
+		assert.NotErrorIs(t, err, errAutofixBranchSkip, name)
+	}
+}
+
+func TestAutofixEnvBitbucketOwnBranchIsSkipped(t *testing.T) {
+	m := baseBitbucketEnv()
+	m["BITBUCKET_BRANCH"] = "appknox-autofix/main"
+	_, err := readAutofixCIEnv(envFrom(m))
+	assert.ErrorIs(t, err, errAutofixBranchSkip)
+}
+
+func TestAPICIProvider(t *testing.T) {
+	assert.Equal(t, "github_actions", apiCIProvider("github_actions"))
+	assert.Equal(t, "ci_pipeline", apiCIProvider("gitlab_ci"))
+	assert.Equal(t, "ci_pipeline", apiCIProvider("bitbucket_pipelines"))
+}
+
 func TestResolveFileID(t *testing.T) {
 	id, err := resolveAutofixFileID(12, envFrom(map[string]string{"APPKNOX_FILE_ID": "99"}))
 	require.NoError(t, err)
@@ -394,9 +498,8 @@ func TestReopenRestoresDeletedBranch(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	run := &autofixRun{ctx: context.Background(), gh: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
-	pr := &githubPR{Number: 3}
-	pr.Head.SHA = "s3"
+	run := &autofixRun{ctx: context.Background(), forge: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
+	pr := &autofixPR{Number: 3, HeadSHA: "s3"}
 	assert.True(t, run.reopen(pr))
 	assert.Equal(t, []string{
 		"GET /repos/acme/app/branches/appknox-autofix/main",
@@ -415,8 +518,8 @@ func TestReopenFailureFallsBack(t *testing.T) {
 		w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
-	run := &autofixRun{ctx: context.Background(), gh: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
-	assert.False(t, run.reopen(&githubPR{Number: 3}))
+	run := &autofixRun{ctx: context.Background(), forge: newGitHubClient(srv.URL, "acme/app", "tok"), head: "appknox-autofix/main"}
+	assert.False(t, run.reopen(&autofixPR{Number: 3}))
 }
 
 func TestPrCreateHint(t *testing.T) {
